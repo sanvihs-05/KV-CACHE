@@ -75,13 +75,23 @@ def warn_offload_location(path: str):
         print("WARNING: offload_dir is inside OneDrive. OneDrive would upload every KV block.", file=sys.stderr)
 
 
+def make_workload(wcfg, tok):
+    """Synthetic workload or a real conversation trace (workload.source)."""
+    if wcfg.source == "trace":
+        from .trace import load_trace_workload
+        return load_trace_workload(wcfg, tok, skip=wcfg.trace_skip)
+    if wcfg.source != "synthetic":
+        raise ValueError(f"workload.source must be 'synthetic' or 'trace', not '{wcfg.source}'")
+    return generate_workload(wcfg, tok)
+
+
 def run_multiturn(cfg: ExperimentConfig, run_dir: Path, verbose: bool, train_set: list | None = None) -> dict:
     from .engines import make_engine
 
     engine = make_engine(cfg.engine)
     wcfg = cfg.workload
     wcfg.max_context_tokens = min(wcfg.max_context_tokens, engine.max_context - wcfg.gen_tokens)
-    wl = generate_workload(wcfg, engine.tokenizer)
+    wl = make_workload(wcfg, engine.tokenizer)
     B = cfg.store.block_tokens
 
     # reuse predictor is trained on a *different* trace than the one evaluated
@@ -94,7 +104,14 @@ def run_multiturn(cfg: ExperimentConfig, run_dir: Path, verbose: bool, train_set
         holder = _EC(); holder.workload = train_cfg
         apply_overrides(holder, train_set)
         train_cfg = holder.workload
-    counts, gaps = turn_gap_stats(generate_workload(train_cfg, engine.tokenizer))
+    if wcfg.source == "trace":                       # train on later, unseen conversations of the trace
+        from .trace import count_conversations
+        train_cfg.trace_skip = wcfg.trace_skip + wcfg.num_conversations
+        left = count_conversations(wcfg.trace_path) - train_cfg.trace_skip
+        if left < 1:
+            raise ValueError("the trace has no conversations left to train the reuse predictor on")
+        train_cfg.num_conversations = min(train_cfg.num_conversations, left)
+    counts, gaps = turn_gap_stats(make_workload(train_cfg, engine.tokenizer))
     policy = make_policy(cfg.policy, continuation=ContinuationModel(counts, gaps),
                          future=future_uses(wl.requests, B))
 
@@ -108,6 +125,14 @@ def run_multiturn(cfg: ExperimentConfig, run_dir: Path, verbose: bool, train_set
             gpu_decode = True
     elif s.codec_device != "cpu":
         raise ValueError(f"store.codec_device must be 'cpu' or 'cuda', not '{s.codec_device}'")
+    if s.gpu_kv == "int8":
+        c = policy.codec
+        if not gpu_decode or c.method != "int8" or c.compress:
+            raise ValueError("store.gpu_kv=int8 needs codec_device=cuda, the hf engine and a plain int8 "
+                             "policy (e.g. reuse_int8, spill_int8)")
+        engine.enable_int8_kv(c.group, B)                    # KV stays int8: SSD -> GPU -> SSD
+    elif s.gpu_kv != "fp16":
+        raise ValueError(f"store.gpu_kv must be 'fp16' or 'int8', not '{s.gpu_kv}'")
     store = TieredKVStore(policy, s.offload_dir, ram_bytes=int(s.ram_mb * 2**20), ssd_bytes=int(s.ssd_gb * 2**30),
                           async_writes=s.async_writes, max_pending_bytes=int(s.max_pending_mb * 2**20),
                           fsync=s.fsync, bypass_page_cache=s.bypass_page_cache, read_encoded=gpu_decode)
@@ -135,7 +160,10 @@ def run_multiturn(cfg: ExperimentConfig, run_dir: Path, verbose: bool, train_set
         res = engine.run_turn(r.prompt_ids, blocks, n_cached, r.gen_tokens, kv_range)
         tp0 = time.perf_counter()
         for j, h in enumerate(hashes[len(blocks):]):
-            store.put(h, res.new_kv[:, :, :, j * B:(j + 1) * B].copy())
+            if res.new_blocks is not None:                   # gpu_kv=int8: already-encoded blocks
+                store.put(h, res.new_blocks[j])
+            else:
+                store.put(h, res.new_kv[:, :, :, j * B:(j + 1) * B].copy())
         put_s = time.perf_counter() - tp0
         latency = time.perf_counter() - t0
         rows.append({
@@ -172,7 +200,8 @@ def run_multiturn(cfg: ExperimentConfig, run_dir: Path, verbose: bool, train_set
         "latency_mean_s": statistics.fmean(lat), "latency_p50_s": _pct(lat, 0.5), "latency_p95_s": _pct(lat, 0.95),
         "ttft_mean_s": statistics.fmean(ttft), "ttft_p95_s": _pct(ttft, 0.95),
         "decode_tok_per_s": dec_tok / dec_s if dec_s > 0 else None,
-        "offload_dir_peak_bytes": mon.peak, "codec_device": cfg.store.codec_device,
+        "offload_dir_peak_bytes": mon.peak, "codec_device": cfg.store.codec_device, "gpu_kv": cfg.store.gpu_kv,
+        "pcie_bytes": getattr(engine, "pcie_bytes", 0) + getattr(getattr(policy.codec, "_gpu", None), "pcie_bytes", 0),
         "load_s_total": sum(x["load_s"] for x in rows), "extract_s_total": sum(x["extract_s"] for x in rows),
         **store.summary(), **disk_delta,
     }

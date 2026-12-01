@@ -261,3 +261,119 @@ def test_int8_gpu_cache_decode_matches_reference():
         ref = reference(q, kd, vd)
         out = c.decode(q, layer, 1 / 8).float()
         assert ((out - ref).norm() / ref.norm()).item() < 2e-3
+
+
+# ---------------------------------------------------------------- closed int8 loop (store.gpu_kv=int8)
+
+@pytest.mark.parametrize("hkv,d,g", [(2, 64, 64), (4, 128, 64), (2, 128, 128)])
+def test_int8_cache_export_is_byte_identical_to_codec(hkv, d, g):
+    """KV appended to the GPU int8 cache, exported as blocks == Codec('int8').encode of the same fp16."""
+    from kvwear.cuda.int8_cache import Int8GpuCache
+    L, T, Tb = 3, 192, 64
+    kv = _block((L, 2, hkv, T, d), seed=hkv + d)
+    c = Int8GpuCache(L, hkv, d, max_tokens=T + 40, group=g)
+    for l in range(L):
+        k = torch.from_numpy(kv[l, 0]).cuda().unsqueeze(0)
+        v = torch.from_numpy(kv[l, 1]).cuda().unsqueeze(0)
+        c.update(k[:, :, :100], v[:, :, :100], l)               # two appends: prefill chunk + rest
+        c.update(k[:, :, 100:], v[:, :, 100:], l)
+    got = c.export_blocks(0, T, Tb)
+    codec = Codec("int8", group=g)
+    assert len(got) == T // Tb
+    for i, b in enumerate(got):
+        assert bytes(b.data) == codec.encode(np.ascontiguousarray(kv[:, :, :, i * Tb:(i + 1) * Tb]))
+    mid = c.export_blocks(64, 128, Tb)                           # an offset range
+    assert bytes(mid[0].data) == bytes(got[1].data)
+
+
+def test_int8_cache_load_blocks_roundtrip():
+    """SSD-format blocks -> cache (no fp16 step) -> gather == CPU decode; re-export == the input bytes."""
+    from kvwear.cuda.int8_cache import Int8GpuCache, cache_ext
+    L, hkv, d, Tb, nb = 2, 2, 64, 64, 3
+    kv = _block((L, 2, hkv, nb * Tb, d), seed=5)
+    datas = [bytearray(Codec("int8").encode(np.ascontiguousarray(kv[:, :, :, i * Tb:(i + 1) * Tb]))) for i in range(nb)]
+    c = Int8GpuCache(L, hkv, d, max_tokens=nb * Tb + 64)
+    sent = c.load_blocks([EncodedBlock(x) for x in datas])
+    assert c.get_seq_length(0) == nb * Tb
+    assert sent == sum(len(memoryview(EncodedBlock(x).payload).cast("B")) for x in datas)
+    deq = np.concatenate([Codec.decode(x) for x in datas], axis=3)
+    for l in range(L):
+        k, v = cache_ext().gather_int8(c.buf[l], hkv, nb * Tb, d, c.tmax, c.g)
+        np.testing.assert_array_equal(k.cpu().numpy(), deq[l, 0])
+        np.testing.assert_array_equal(v.cpu().numpy(), deq[l, 1])
+    assert [bytes(b.data) for b in c.export_blocks(0, nb * Tb, Tb)] == [bytes(x) for x in datas]
+
+
+def _tiny_hf(name):
+    tr = pytest.importorskip("transformers")
+    try:
+        tok = tr.AutoTokenizer.from_pretrained(name, local_files_only=True)
+        model = tr.AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.float16, local_files_only=True,
+                                                        attn_implementation="sdpa").cuda().eval()
+    except Exception as e:                                      # pragma: no cover - not downloaded
+        pytest.skip(f"{name} not in the local HF cache: {e}")
+    return tok, model
+
+
+@pytest.mark.parametrize("name", ["facebook/opt-125m", "Qwen/Qwen2.5-0.5B-Instruct"])
+def test_int8_cache_decode_follows_fp16_model(name):
+    """Prefill + 12 teacher-forced decode steps on the int8 GPU cache (OPT: per-layer hook, Qwen:
+    AttentionInterface) track the fp16 DynamicCache run: logits within a few percent, same greedy token
+    wherever fp16 is not a near-tie. (Real text: a repetitive prompt makes many near-ties.)"""
+    from transformers import DynamicCache
+    from kvwear.cuda.int8_cache import Int8GpuCache, use_int8_attention
+    tok, model = _tiny_hf(name)
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")[:3000]
+    ids = torch.tensor([tok(text)["input_ids"]], device="cuda")
+    outs = {}
+    with torch.inference_mode():
+        for kind in ("fp16", "int8"):
+            cache = DynamicCache() if kind == "fp16" else Int8GpuCache.for_model(model, ids.shape[1] + 20)
+            ctx = use_int8_attention(model, cache) if kind == "int8" else __import__("contextlib").nullcontext()
+            toks, logits = [], []
+            with ctx:
+                out = model(input_ids=ids, past_key_values=cache, use_cache=True)
+                for _ in range(12):
+                    nxt = out.logits[:, -1:].argmax(-1)
+                    toks.append(nxt.item())
+                    logits.append(out.logits[0, -1].float())
+                    out = model(input_ids=nxt if kind == "fp16" else torch.tensor([[outs["fp16"][0][len(toks) - 1]]],
+                                                                                  device="cuda"),
+                                past_key_values=cache, use_cache=True)
+            outs[kind] = (toks, torch.stack(logits))
+    a, b = outs["fp16"], outs["int8"]
+    rel = ((a[1] - b[1]).norm(dim=-1) / a[1].norm(dim=-1)).max().item()
+    assert rel < 0.15, rel
+    top2 = torch.topk(a[1], 2, dim=-1).values
+    clear = (top2[:, 0] - top2[:, 1]) > 0.5                       # fp16 has a clear winner
+    same = a[1].argmax(-1) == b[1].argmax(-1)
+    assert bool(same[clear].all()), (a[0], b[0])
+
+
+def test_runner_hf_int8_loop_same_admission_as_cuda_path(tmp_path):
+    """Real model (OPT-125m): gpu_kv=int8 makes exactly the same hit / admission / write decisions as
+    the fp16 GPU path, writes the same number of bytes (int8 blocks have a fixed size), and moves
+    fewer bytes over PCIe."""
+    _tiny_hf("facebook/opt-125m")
+    from kvwear.runner import main
+    import json, io, contextlib
+
+    def run(kv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            main(["--config", "configs/smoke.yaml", "--engine", "hf", "--policy", "spill_int8",
+                  "--run-id", f"loop-{kv}", "--quiet",
+                  "--set", "engine.model=facebook/opt-125m", "--set", f"results_dir={tmp_path}",
+                  "--set", f"store.offload_dir={tmp_path}/off_{kv}", "--set", "store.ram_mb=2",
+                  "--set", "store.codec_device=cuda", "--set", f"store.gpu_kv={kv}",
+                  "--set", "store.async_writes=false"])
+        line = [l for l in buf.getvalue().splitlines() if l.startswith("KVWEAR_RESULT")][0]
+        return json.loads(line.split(" ", 1)[1])
+
+    a, b = run("fp16"), run("int8")
+    for k in ("ram_hits", "ssd_hits", "misses", "ssd_admitted", "app_ssd_writes", "app_bytes_written",
+              "cached_tokens"):
+        assert a[k] == b[k], k
+    assert b["ssd_hits"] > 0 and b["gpu_kv"] == "int8"
+    assert b["pcie_bytes"] < a["pcie_bytes"]

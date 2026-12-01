@@ -29,7 +29,14 @@ decode attention on the **tensor cores** (inline-PTX `mma.sync`, FlashAttention-
 registers): **2.3× faster than the best CUDA-core kernel and 9–13× faster than SDPA**. A measured
 roofline, a per-kernel occupancy report and a one-command Nsight Compute profile come with it. End to end, quantized policies get **47–60% lower
 time-to-first-token** with identical SSD writes, and an int8 GPU KV cache makes long-context
-generation **2.18× faster** with half the KV memory. Details: [docs/CUDA.md](docs/CUDA.md).
+generation **2.18× faster** with half the KV memory. With `store.gpu_kv=int8` the loop is closed: KV
+stays int8 from the SSD through the attention kernel and back to the SSD, with no fp16 round trip.
+A live dashboard runs every GPU benchmark on demand for demonstrations. Details: [docs/CUDA.md](docs/CUDA.md).
+
+**Real conversations.** On 360 real multi-turn ChatGPT conversations (WildChat-1M), `reuse_int8`
+cuts SSD writes by **75%** (vs 62% on the synthetic workload). The predictor's cost is larger on real
+chats: it drops 27% of the blocks that are later read from the SSD, against 4% on synthetic data
+([§8.8](#88-real-conversations-wildchat-1m)).
 
 ---
 
@@ -64,6 +71,7 @@ the baseline. Saved-% comes from the Linux block-device counter. SMART is used f
 | OPT-1.3B, 1000-token context | 54% | **76%** | +6.5% (±12) | 82% |
 | Qwen2.5-0.5B, short context | 26% | **62%** | −1% | 37% |
 | Qwen2.5-0.5B, 8–12K-token documents | 7% | **52%** | −3% | 21% |
+| **Real chats (WildChat-1M)**, OPT-1.3B, 256 MB RAM tier | 52% | **75%** | – (counts only) | 73% |
 
 The oracle row admits only blocks that the future trace reads again, in fp16. It bounds admission
 alone, not admission plus quantization.
@@ -232,7 +240,14 @@ write amplification. kvwear quantifies that for WSL2's ext4-in-VHDX stack.
        counters: app bytes · /proc/diskstats · SMART (Windows, around each run)
 ```
 
-### 5.1 Workload (`kvwear/workload.py`)
+### 5.1 Workload (`kvwear/workload.py`, `kvwear/trace.py`)
+
+Two sources (`workload.source`): the synthetic generator below, or a **real conversation trace**
+(`source=trace`, `trace_path=...`): JSONL of multi-turn chats, e.g. WildChat-1M prepared with
+`tools/prep_wildchat.py`. A trace is turned into the same `Workload` object (same interleaving, same
+context budget), so the store, policies and counters do not change. A user turn of ≥ 300 tokens marks
+the conversation as `has_doc`; the predictor trains on the conversations that follow the evaluated slice.
+
 
 Synthetic multi-turn chats designed to contain every reuse pattern described above:
 
@@ -525,7 +540,43 @@ rather than collapsing**. This is because the structural signals (ghost list, sh
 depend on the learned statistics. The shifted run's latency was measured on a different day and is
 not compared.
 
-### 8.8 Wear projection
+### 8.8 Real conversations (WildChat-1M)
+
+The synthetic trace is the first thing a reviewer questions, so the policies were rerun on real
+multi-turn ChatGPT conversations: 5,000 English, non-toxic conversations from WildChat-1M
+(ODC-BY), prepared with `tools/prep_wildchat.py` and loaded by `kvwear/trace.py`
+(`--set workload.source=trace`). Content and turn structure are real; turns are interleaved the same
+way as the synthetic workload (4 chats open at once). The reuse predictor trains on the conversations
+that follow each evaluation slice, so it never sees the test chats. The real chats are short:
+2.8 turns on average, 49% single-turn, 17% with 5+ turns.
+
+Admission decisions depend only on the token trace, so the sweep (`python -m kvwear.trace_experiment`)
+uses the `sim` engine with OPT's real tokenizer. To spare the laptop SSD, it writes OPT-125m-sized
+blocks (same tokenizer) with RAM and SSD tiers scaled to the same block capacity, in `/dev/shm`. Bytes
+are reported as OPT-1.3B equivalents. 3 disjoint slices of 120 conversations (315 requests per run),
+compared with 3 seeds of the synthetic workload under identical settings
+(`results/trace/trace.md`):
+
+| policy | WildChat: SSD writes | vs write-through | SSD hits | Synthetic: vs write-through | SSD hits |
+|---|---|---|---|---|---|
+| write_through | 22.5 ± 7.7 GiB | baseline | 957 | baseline | 662 |
+| spill | 22.3 GiB | −1% | 957 | −2% | 662 |
+| `reuse` | 10.9 GiB | **−52%** | 701 | −26% | 637 |
+| oracle (fp16) | 6.0 GiB | −73% | 957 | −32% | 662 |
+| spill_int8 | 11.5 GiB | −49% | 957 | −49% | 662 |
+| `reuse_int8` | 5.6 GiB | **−75%** | 701 | −62% | 637 |
+
+* **The savings get larger on real chats** (`reuse` −52% vs −26%, `reuse_int8` −75% vs −62%):
+  real conversations end early far more often, so more of the KV that write-through persists is
+  dead.
+* **The predictor's cost also gets larger.** It drops 27% of the blocks that would later be read
+  from the SSD (957 → 701 hits) against 4% on the synthetic trace, so 12% more prompt tokens are
+  recomputed. The oracle shows the gap: it saves 73% with no lost hits. A predictor trained on
+  real turn statistics (or an online threshold) is the obvious next step.
+* Caveats: the interleaving is synthetic (WildChat timestamps would allow real arrival order), and
+  these are counts. Latency on real chats was not measured with the real model.
+
+### 8.9 Wear projection
 
 With OPT-1.3B at 1 GB RAM, write-through produces ~0.2 GB of SMART writes per 1,000 tokens, or
 ~0.6–1.0 GB per average chat. At 50 chats/day that is **~4–6% of a 300 TBW rating per year**
@@ -536,7 +587,7 @@ With OPT-1.3B at 1 GB RAM, write-through produces ~0.2 GB of SMART writes per 1,
 python -m kvwear.analysis project --gb-per-chat 2 --chats-per-day 50 --tbw-tb 300   # worked example
 ```
 
-### 8.9 Takeaways
+### 8.10 Takeaways
 
 1. Admission alone reaches 26–54% depending on the workload and tracks the oracle bound (37–82%).
    Quantization alone reaches 48–49% (int8).
@@ -552,14 +603,14 @@ python -m kvwear.analysis project --gb-per-chat 2 --chats-per-day 50 --tbw-tb 30
 
 ## 9. Tests
 
-`pytest` suite: **165 tests, all passing** in WSL with the GPU (39 core tests + 126 CUDA tests,
-~1.5 min). The 39 core tests need no GPU and also pass on Windows; the CUDA tests skip themselves
+`pytest` suite: **181 tests, all passing** in WSL with the GPU (48 core tests + 133 CUDA tests,
+~2 min). The 48 core tests need no GPU and also pass on Windows; the CUDA tests skip themselves
 when no GPU or `nvcc` is present. The end-to-end tests use the `sim` engine and real file I/O in a
 temporary directory.
 
 ```
 py -3.10 -m pytest -q tests                        # Windows (core tests; CUDA tests skip)
-bash linux/cuda_env.sh python -m pytest -q tests   # WSL with GPU: all 165
+bash linux/cuda_env.sh python -m pytest -q tests   # WSL with GPU: all 181
 ```
 
 | File | What is verified |
@@ -567,7 +618,9 @@ bash linux/cuda_env.sh python -m pytest -q tests   # WSL with GPU: all 165
 | `test_codecs.py` (9) | fp16 is bit-exact; int8/int4 error and size bounds for both backends (relative error ≤ 1% / 20%, size ≤ 0.53× / 0.29×); numpy and torch backends produce identical bytes; zstd/zlib round-trip; odd head dims and constant groups; malformed input rejected |
 | `test_store.py` (14) | write-through writes each unique block exactly once; spill writes only on eviction; `no_ssd` never writes; lookup returns the longest prefix and promotes it; SSD capacity eviction deletes files; async writer correctness; quantized policies write fewer bytes; reuse-aware drops dead and keeps shared blocks; ghost list proves blocks; oracle writes only reused blocks and keeps blocks the current lookup needs; refuses to wipe a foreign directory; policy-spec parsing; continuation-model Bayes estimates |
 | `test_workload.py` (7) | determinism per seed; every turn emitted once with a correct last-turn flag; context budget respected; shared system prompt yields shared blocks; each turn extends the previous prefix; gap statistics; block-hash prefix property |
-| `test_cuda.py` (126) | every quantize optimization stage (v0–v4) produces **byte-identical** output to the CPU codec on 5 shapes incl. odd group sizes and misaligned payloads (fallback paths); GPU dequantize equals CPU decode exactly; zlib/zstd blocks; the batched loader equals CPU decode + concatenate for mixed fp16 / int8 / int4 blocks; the store writes identical SSD files and counts with `codec_device=cuda`; the runner writes identical bytes; paged int8 attention v1–v3 within 2e-3 and tensor-core v4/v5 within 4e-3 of an fp32 reference (MHA, GQA with R = 2..16, head_dim 64/128, scale groups 64/128, partial blocks, many/few splits); kernel selection; the int8 GPU generation cache appends bit-exactly and decodes within 2e-3; kernel-attribute report and roofline ceiling kernels |
+| `test_cuda.py` (133) | every quantize optimization stage (v0–v4) produces **byte-identical** output to the CPU codec on 5 shapes incl. odd group sizes and misaligned payloads (fallback paths); GPU dequantize equals CPU decode exactly; zlib/zstd blocks; the batched loader equals CPU decode + concatenate for mixed fp16 / int8 / int4 blocks; the store writes identical SSD files and counts with `codec_device=cuda`; the runner writes identical bytes; paged int8 attention v1–v3 within 2e-3 and tensor-core v4/v5 within 4e-3 of an fp32 reference (MHA, GQA with R = 2..16, head_dim 64/128, scale groups 64/128, partial blocks, many/few splits); kernel selection; the int8 GPU generation cache appends bit-exactly and decodes within 2e-3; kernel-attribute report and roofline ceiling kernels; **closed int8 loop**: blocks exported from the GPU int8 cache are byte-identical to the CPU codec, SSD blocks load into it exactly (gather == CPU decode), OPT and Qwen decode on it tracks the fp16 model, and a real-model run with `gpu_kv=int8` makes the same hit / admission / write decisions as the fp16 GPU path while moving fewer bytes over PCIe |
+| `test_trace.py` (5) | real-trace workloads: every turn once with a correct last-turn flag, pasted text marks `has_doc`, context budget holds, disjoint evaluation / training slices, trace statistics, a full runner sweep on a trace |
+| `test_dashboard.py` (4) | live dashboard server: SSE event streaming, job errors reported and the GPU lock released, "busy" while another GPU job runs, static files served and path traversal refused |
 | `test_ncu_report.py` (2) | Nsight Compute CSV parser: units ("6,291.5 Kbyte"), stall-reason ranking, combine kernels folded into their attention launch |
 | `test_end_to_end.py` (7) | full sim run across policies (`no_ssd` writes 0, `oracle` < `write_through`, `spill` ≤ `write_through`, int4 < 0.35× fp16, identical trace for every policy, recomputation bounds); analysis report generation; idle-rate subtraction; KV attribution via the `no_ssd` control; wear-projection arithmetic; FlexLLMGen command builder and output parser; dotted config overrides |
 
@@ -639,7 +692,18 @@ Single experiments:
 .\windows\run_experiment.ps1 -Config configs/qwen.yaml -Policies reuse,reuse_int8 -TrainSet "workload.num_shared_docs=8"
 ```
 
-### 10.5 Without SMART (no admin, Linux only)
+### 10.5 Real conversations (WildChat-1M)
+
+```bash
+pip install datasets
+python tools/prep_wildchat.py --out ~/traces/wildchat_en.jsonl --limit 5000
+python -m kvwear.trace_experiment --trace ~/traces/wildchat_en.jsonl --out results/trace   # §8.8
+# any single run on the trace:
+python -m kvwear.runner --policy reuse_int8 --set workload.source=trace \
+    --set workload.trace_path=~/traces/wildchat_en.jsonl --set workload.num_conversations=120
+```
+
+### 10.6 Without SMART (no admin, Linux only)
 
 ```bash
 bash linux/run_sweep.sh results/x 2 --set store.ram_mb=256
@@ -649,7 +713,7 @@ python -m kvwear.runner --config configs/default.yaml --policy reuse \
     --train-set 'workload.mix={doc_qa: 0.1, debug: 0.1, general: 0.8}'      # predictor shift test
 ```
 
-### 10.6 Analysis
+### 10.7 Analysis
 
 ```powershell
 py -3.10 -m kvwear.analysis report --experiments results\final\experiments_ram256.csv `
@@ -668,7 +732,7 @@ Quality:
 python -m kvwear.quality --model facebook/opt-1.3b --codecs int8,int4 --samples 20 --out results/quality.json
 ```
 
-### 10.7 Developing without a GPU
+### 10.8 Developing without a GPU
 
 ```powershell
 py -3.10 -m kvwear.runner --config configs/smoke.yaml --engine sim --policy reuse_int4 --set store.offload_dir=C:\kvwear_offload
@@ -686,6 +750,8 @@ configs/              default.yaml, smoke.yaml, flexgen.yaml, qwen.yaml, qwen_lo
 kvwear/
   config.py           dataclass configs, YAML + dotted --set overrides
   workload.py         synthetic multi-turn chats (shared docs, one-off logs, abandonment, truncation)
+  trace.py            real conversation traces (JSONL) -> the same Workload
+  trace_experiment.py policy sweep on real traces vs the synthetic workload
   blocks.py           prefix-chained block hashes
   policy.py           admission policies, ReuseAware, ContinuationModel, Oracle, presets
   codecs.py           fp16 / int8 / int4 (+zstd/zlib), numpy and torch backends
@@ -699,17 +765,22 @@ kvwear/
   quality.py          top-1 agreement / KL / perplexity of quantized KV
   cuda/               CUDA kernels + bindings + benchmarks (see docs/CUDA.md)
     kvquant_kernels.cu   quantize v0..v4, dequantize, batched dequantize+scatter
-    kvattn_kernels.cu    paged int8 flash-decoding attention v1..v3, fp16 baseline
+    kvattn_kernels.cu    paged int8 flash-decoding attention v1..v5 (v4 WMMA, v5 mma.sync), fp16 baseline
+    kvprof_kernels.cu    roofline ceiling kernels, kernel attributes + occupancy
     kvquant_bindings.cpp PyTorch bindings;  __init__.py: JIT build, GpuCodec, BlockLoader
     kvcache_kernels.cu + int8_cache.py   int8 GPU KV cache for generation (transformers hook)
-    attention.py, bench.py, bench_attention.py, bench_overlap.py, bench_generate.py, compare_e2e.py
-docs/CUDA.md          GPU design, optimization steps, benchmarks
+    attention.py, roofline.py, ncu_targets.py, ncu_report.py, bench*.py, compare_e2e.py, compare_loop.py
+  dashboard/          live GPU dashboard (stdlib HTTP server + SSE, plain JS/SVG page)
+docs/CUDA.md          GPU design, optimization steps, profiling, benchmarks, dashboard
+tools/prep_wildchat.py WildChat-1M -> kvwear trace (JSONL)
 linux/                setup_wsl.sh, check_offload.sh, run_sweep.sh, qwen_prelim.sh, cuda_env.sh,
-                      cuda_e2e.sh, flexllmgen-laptop.patch, pinned versions
+                      cuda_e2e.sh, gpu_loop_e2e.sh, setup_nsight.sh, profile_ncu.sh, dashboard.sh,
+                      flexllmgen-laptop.patch, pinned versions
 windows/              SmartLogger.psm1, KvwearWsl.psm1, log_smart.ps1, week1_check.ps1,
-                      run_experiment.ps1, run_all.ps1
-tests/                pytest suite (165 tests: 39 core + 126 CUDA)
+                      run_experiment.ps1, run_all.ps1, dashboard.ps1
+tests/                pytest suite (181 tests: 48 core + 133 CUDA)
 results/cuda/         kernel / attention / overlap / end-to-end GPU benchmarks and plots
+results/trace/        policies on real WildChat conversations vs the synthetic workload
 results/final/        SMART-bracketed campaign: raw CSVs, reports, plots
 results/prelim/       Linux-only sweeps, quality results, FlexLLMGen runs
 ```
@@ -718,9 +789,10 @@ results/prelim/       Linux-only sweeps, quality results, FlexLLMGen runs
 
 ## 12. Limitations and threats to validity
 
-* **Synthetic workload.** Turn counts, abandonment and sharing come from a generator, not a real
-  chat trace. The shift test (§8.7) checks robustness to one change in these statistics, but it
-  is still the same generator.
+* **Workload.** The main SMART campaign uses the synthetic generator. Real WildChat conversations
+  (§8.8) confirm and enlarge the write savings, but they were evaluated as counts with the `sim`
+  engine (admission does not depend on KV values), not with SMART and the real model, and their
+  turn interleaving is still synthetic (4 chats open at once).
 * **Small models.** OPT-1.3B and Qwen2.5-0.5B fit a 4 GB GPU. Larger models have more KV per token
   and higher recompute cost, which should favour offloading, but this is untested here.
 * **Three repetitions.** Write reductions are tightly resolved (Linux counter ±0.1%). Several latency
@@ -738,16 +810,17 @@ results/prelim/       Linux-only sweeps, quality results, FlexLLMGen runs
 
 ## 13. Future work
 
-* Replay real multi-turn statistics (e.g. turn-count and abandonment distributions from public
-  chat logs) or a public prefix-reuse trace.
+* A better reuse predictor for real chats: on WildChat the Bayesian continuation model loses 27% of
+  the SSD hits that the oracle keeps. Richer features (message length, idle wall-clock time) or an
+  online threshold. Real arrival order from WildChat timestamps.
 * `oracle_int8` and more repetitions for the latency comparisons.
 * Larger models (7B-class with 4-bit weights) and longer contexts, where loading KV from SSD should
   dominate recomputation.
 * Native Linux to separate KV writes from virtualization overhead.
 * An endurance budget as an explicit control target: adapt the admission threshold online to stay
   under a TBW-per-year budget.
-* Feed SSD-tier int8 blocks straight into the int8 GPU cache's block table (no fp16 round trip on
-  SSD hits), and extend the int8 GPU cache to batched decoding and OPT's attention class.
+* End-to-end timing of the closed int8 loop (`linux/gpu_loop_e2e.sh`: TTFT, decode speed and PCIe
+  bytes for cpu / cuda / cuda+int8), and batched decoding in the int8 GPU cache.
 
 ---
 
@@ -794,10 +867,25 @@ kernel from the CUDA runtime, and a one-command Nsight Compute report (`linux/pr
 profile is what exposed the GQA kernel as latency-bound (168 registers, 25% occupancy, 18% of
 bandwidth) and drove the tensor-core redesign.
 
+**Live dashboard:** `bash linux/dashboard.sh` (or `windows\dashboard.ps1`) serves
+http://localhost:8765, where every benchmark above runs live on the GPU at the press of a button:
+the quantize ladder with byte-identity checks, decode attention v1–v5 vs PyTorch, the roofline, the
+stream-overlap timeline, the occupancy table, and a token-by-token generation race (fp16 cache vs
+int8 GPU cache) on a long prompt made of this repository's own docs, with live GPU telemetry.
+See [docs/CUDA.md](docs/CUDA.md#live-dashboard-for-demonstrations).
+
 **End to end on the real model** (same trace, `codec_device` cpu vs cuda, 3 reps): SSD bytes are
 identical in every configuration; on OPT-1.3B with a 256 MB RAM tier, time-to-first-token drops
 **47% (`reuse_int8`) to 60% (`spill_int4`)** and mean latency **13–19%** (run noise ±2%). So the
 quantized policies that save the most SSD wear are now also faster than the uncompressed baseline.
+
+**Closed int8 loop** (`--set store.gpu_kv=int8`): before, a quantized block was dequantized to fp16
+on load, attended in fp16, copied off the GPU in fp16 and quantized again on eviction. Now a repack
+kernel (`int8_blocks_xfer`) moves SSD int8 blocks straight into the GPU int8 cache, decode attention
+reads int8 (OPT through a per-layer hook, Qwen/Llama through `AttentionInterface`), and new blocks
+leave the GPU as finished int8 payloads that the writer only writes. Exported blocks are
+byte-identical to the CPU codec; admission, hits and SSD bytes are identical to the fp16 GPU path
+(tests). End-to-end timing: `linux/gpu_loop_e2e.sh` (pending a plugged-in run).
 
 **Generation with an int8 GPU KV cache** (Qwen2.5-0.5B, HF transformers `Cache` + attention hook):
 decode is **2.18× faster at 31.7K tokens of context** (12.4 → 27.0 tok/s), KV memory is halved

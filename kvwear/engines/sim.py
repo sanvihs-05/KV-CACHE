@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 
-from ..workload import FakeTokenizer
+from ..workload import FakeTokenizer, HFTokenizer
 from . import KNOWN_SHAPES, TurnResult
 
 
@@ -24,7 +24,8 @@ class SimEngine:
             self.layers = c.num_hidden_layers
             self.kv_heads = getattr(c, "num_key_value_heads", None) or c.num_attention_heads
             self.head_dim = getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads
-        self.tokenizer = FakeTokenizer()
+        # real traces: token counts (and so block counts, hits, writes) need the model's tokenizer
+        self.tokenizer = HFTokenizer(cfg.model) if getattr(cfg, "sim_tokenizer", "fake") == "model" else FakeTokenizer()
         self.max_context = 2048
         self.rng = np.random.default_rng(0)
         self.description = f"sim:{cfg.model}"

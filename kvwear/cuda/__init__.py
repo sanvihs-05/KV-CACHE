@@ -118,6 +118,7 @@ class GpuCodec:
             raise ValueError("GpuCodec handles int8 and int4 (fp16 needs no kernel)")
         self.method, self.variant = method, variant
         self._tls = threading.local()
+        self.pcie_bytes = 0                    # host <-> GPU bytes moved by encode_payload
 
     def _state(self):
         import torch
@@ -149,6 +150,7 @@ class GpuCodec:
             pin_out = st["pin_out"].get(payload.numel())
             pin_out.copy_(payload, non_blocking=True)           # DMA back, async
             st["stream"].synchronize()
+        self.pcie_bytes += nb + payload.numel()
         return pin_out.numpy().tobytes()
 
     @staticmethod

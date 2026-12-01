@@ -72,6 +72,62 @@ __global__ void gather_int8_rows(const uint8_t* __restrict__ src, __half* __rest
     }
 }
 
+// ------------------------------------------------------------------ int8 block <-> int8 cache repack
+// Moves KV blocks in kvwear's SSD format straight into (or out of) the GPU int8 cache, without
+// ever going through fp16: the bytes are the same quantized values, only the layout differs.
+//   block payload (one block = Tb tokens, all layers):
+//       [G_b fp16 scales][n_b int8],  row (l, kv, h, tt) in that order, D values per row,
+//       gpr = D/g scales per row, G_b = L*2*Hkv*Tb*gpr
+//   cache (one buffer per layer, `stride` bytes apart):
+//       [2*Hkv*Tmax*gpr fp16 scales][2*Hkv*Tmax*D int8],  row (kv, h, t)
+// grid.y = block index; block b covers tokens [t_start + b*Tb, t_start + (b+1)*Tb).
+// One thread per 8 int8 values (8-byte loads/stores); the thread of the first 8 values of a row
+// also moves that row's scales. to_cache: 1 = blocks -> cache (load), 0 = cache -> blocks (export).
+__global__ void int8_blocks_xfer(uint8_t* __restrict__ cache, long stride, long cache_groups, int Tmax,
+                                 uint8_t* __restrict__ blocks, const long* __restrict__ boffs,
+                                 int L, int Hkv, int Tb, int D, int gpr, int t_start, int to_cache) {
+    const int b = blockIdx.y;
+    const int CPR = D / 8;
+    const long rows = (long)L * 2 * Hkv * Tb;
+    const long Gb = rows * gpr;
+    uint8_t* bp = blocks + boffs[b];
+    __half* bsc = reinterpret_cast<__half*>(bp);
+    uint8_t* bq = bp + 2 * Gb;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < rows * CPR; i += (long)gridDim.x * blockDim.x) {
+        const long row = i / CPR;
+        const int c = (int)(i - row * CPR);
+        const int tt = (int)(row % Tb);
+        long rest = row / Tb;
+        const int h = (int)(rest % Hkv);
+        rest /= Hkv;
+        const int kv = (int)(rest % 2), l = (int)(rest / 2);
+        uint8_t* cl = cache + (long)l * stride;
+        const long crow = ((long)kv * Hkv + h) * Tmax + t_start + (long)b * Tb + tt;
+        uint2* cv = reinterpret_cast<uint2*>(cl + 2 * cache_groups + crow * D) + c;
+        uint2* bv = reinterpret_cast<uint2*>(bq + row * D) + c;
+        if (to_cache) *cv = *bv; else *bv = *cv;
+        if (c == 0) {
+            __half* csc = reinterpret_cast<__half*>(cl);
+            for (int k = 0; k < gpr; ++k) {
+                if (to_cache) csc[crow * gpr + k] = bsc[row * gpr + k];
+                else bsc[row * gpr + k] = csc[crow * gpr + k];
+            }
+        }
+    }
+}
+
+void launch_int8_blocks_xfer(void* cache, long stride, long cache_groups, int Tmax, void* blocks, const long* boffs,
+                             int nblocks, int L, int Hkv, int Tb, int D, int gpr, int t_start, int to_cache,
+                             cudaStream_t st) {
+    long work = (long)L * 2 * Hkv * Tb * (D / 8);
+    const int T = 256;
+    long gx = (work + T - 1) / T;
+    if (gx > 4096) gx = 4096;
+    dim3 grid((unsigned)gx, (unsigned)nblocks);
+    int8_blocks_xfer<<<grid, T, 0, st>>>((uint8_t*)cache, stride, cache_groups, Tmax, (uint8_t*)blocks, boffs, L, Hkv,
+                                         Tb, D, gpr, t_start, to_cache);
+}
+
 void launch_append_int8(const void* k, const void* v, void* dst, int Hkv, int tnew, int D, int g, int Tmax, int t0,
                         long groups_total, cudaStream_t st) {
     long warps = 2L * Hkv * tnew * (D / g);

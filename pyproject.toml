@@ -11,10 +11,11 @@ extra = ["zstandard", "tabulate"]
 test = ["pytest>=7"]
 
 [tool.setuptools]
-packages = ["kvwear", "kvwear.engines", "kvwear.cuda"]
+packages = ["kvwear", "kvwear.engines", "kvwear.cuda", "kvwear.dashboard"]
 
 [tool.setuptools.package-data]
 "kvwear.cuda" = ["*.cu", "*.cpp", "*.h"]
+"kvwear.dashboard" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

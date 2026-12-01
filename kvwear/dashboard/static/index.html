@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kvwear live GPU</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">▦</span>
+    <div>
+      <h1>kvwear <span class="thin">· live GPU</span></h1>
+      <p class="sub">int8 KV-cache kernels, measured on this machine as you watch</p>
+    </div>
+  </div>
+  <div class="device" id="device">connecting…</div>
+  <div class="top-right">
+    <span class="badge warn" id="capped" hidden></span>
+    <span class="badge" id="power" hidden></span>
+    <button class="ghost" id="theme" type="button" title="Toggle light / dark">◐</button>
+  </div>
+</header>
+
+<section class="tele" id="tele" aria-label="GPU telemetry"></section>
+
+<nav class="tabs" role="tablist">
+  <button role="tab" data-tab="quant" aria-selected="true">1 · Quantize ladder</button>
+  <button role="tab" data-tab="attn">2 · Decode attention</button>
+  <button role="tab" data-tab="roof">3 · Roofline</button>
+  <button role="tab" data-tab="streams">4 · Streams</button>
+  <button role="tab" data-tab="occ">5 · Occupancy</button>
+  <button role="tab" data-tab="gen">6 · Generation race</button>
+</nav>
+
+<main>
+<!-- 1 -->
+<section class="panel" id="tab-quant">
+  <div class="controls">
+    <label>Format <select id="q-method"><option value="int8">int8</option><option value="int4">int4</option></select></label>
+    <label>KV data <select id="q-size"><option value="12">12 MiB (1 OPT block)</option><option value="48" selected>48 MiB (4 blocks)</option><option value="192">192 MiB (16 blocks)</option></select></label>
+    <button class="run" id="q-run" type="button">Run on GPU</button>
+    <span class="status" id="q-status"></span>
+  </div>
+  <div class="grid2">
+    <div class="card wide">
+      <h2>Achieved DRAM bandwidth per optimization stage</h2>
+      <p class="hint">Quantization is memory-bound, so the goal is the bandwidth roof. Each stage is the same algorithm, written better. Output is checked byte-for-byte against the CPU codec.</p>
+      <div id="q-chart" class="chart"></div>
+    </div>
+    <div class="card">
+      <h2>Headline</h2>
+      <div class="hero" id="q-hero"><span class="muted">run to measure</span></div>
+      <ul class="notes">
+        <li><b>v0→v1</b> coalescing: a warp reads 64 contiguous bytes instead of 32 cache lines</li>
+        <li><b>v1→v2</b> <code>half2</code>: half the memory instructions</li>
+        <li><b>v2→v3</b> values stay in registers: one pass over DRAM</li>
+        <li><b>v3→v4</b> sub-warp per group, 128-bit loads: 512 B per warp instruction</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- 2 -->
+<section class="panel" id="tab-attn" hidden>
+  <div class="controls">
+    <label>Model shape <select id="a-model">
+      <option value="qwen">Qwen2.5-0.5B (14 q / 2 kv heads)</option>
+      <option value="llama">Llama-3-8B shape (32 q / 8 kv, D 128)</option>
+      <option value="opt">OPT-1.3B (32 / 32 heads, MHA)</option></select></label>
+    <label>Context <select id="a-tokens"><option>2048</option><option>4096</option><option>8192</option><option>16384</option><option selected>32768</option></select></label>
+    <button class="run" id="a-run" type="button">Run on GPU</button>
+    <span class="status" id="a-status"></span>
+  </div>
+  <div class="grid2">
+    <div class="card wide">
+      <h2>One decode step, one layer: time (lower is better)</h2>
+      <p class="hint">Every implementation reads the same KV. kvwear's kernels read the int8 blocks in their on-SSD format through a block table; v4/v5 run grouped-query attention on the tensor cores.</p>
+      <div id="a-chart" class="chart"></div>
+    </div>
+    <div class="card">
+      <h2>Headline</h2>
+      <div class="hero" id="a-hero"><span class="muted">run to measure</span></div>
+      <div id="a-meta" class="meta"></div>
+    </div>
+  </div>
+</section>
+
+<!-- 3 -->
+<section class="panel" id="tab-roof" hidden>
+  <div class="controls">
+    <button class="run" id="r-run" type="button">Measure ceilings live</button>
+    <span class="status" id="r-status">Ceilings and grey points: last offline run. Points from tabs 1–2 are added live.</span>
+  </div>
+  <div class="grid2">
+    <div class="card wide">
+      <h2>Roofline: achieved GFLOP/s vs arithmetic intensity</h2>
+      <p class="hint">Left of the ridge a kernel can only be as fast as DRAM; the roof's slope is the measured bandwidth. All kvwear kernels are memory-bound; the GQA attention kernels climb toward the roof stage by stage.</p>
+      <div id="r-chart" class="chart tall"></div>
+    </div>
+    <div class="card">
+      <h2>Measured ceilings</h2>
+      <div id="r-ceil" class="tiles"></div>
+      <p class="hint">FP32: 16 independent FMA chains per thread. DRAM: 128-bit grid-stride kernels over 256 MiB.</p>
+    </div>
+  </div>
+</section>
+
+<!-- 4 -->
+<section class="panel" id="tab-streams" hidden>
+  <div class="controls">
+    <button class="run" id="s-run" type="button">Run on GPU</button>
+    <span class="status" id="s-status"></span>
+  </div>
+  <div class="card">
+    <h2>SSD-writer encoding vs model compute, real GPU timeline (CUDA events)</h2>
+    <p class="hint">A stand-in model runs on the default stream while 2 evicted KV blocks (12 MiB each) per step are quantized for the SSD. Blocking, on a CPU thread, or on the GPU writer's own CUDA stream with pinned buffers.</p>
+    <div id="s-chart"></div>
+  </div>
+</section>
+
+<!-- 5 -->
+<section class="panel" id="tab-occ" hidden>
+  <div class="controls">
+    <button class="run" id="o-run" type="button">Query the CUDA runtime</button>
+    <span class="status" id="o-status">cudaFuncGetAttributes + cudaOccupancyMaxActiveBlocksPerMultiprocessor for every kernel</span>
+  </div>
+  <div class="card">
+    <h2>Registers, shared memory and theoretical occupancy</h2>
+    <div id="o-table"></div>
+  </div>
+</section>
+
+<!-- 6 -->
+<section class="panel" id="tab-gen" hidden>
+  <div class="controls">
+    <label>Context <select id="g-ctx"><option value="4096">4K</option><option value="8192">8K</option><option value="16384" selected>16K</option><option value="24576">24K</option><option value="31744">31.7K</option></select></label>
+    <label>New tokens <select id="g-new"><option>32</option><option selected>64</option><option>128</option></select></label>
+    <label class="grow">Question <input id="g-q" type="text" value="What problem does this project study, and what are its main results?"></label>
+    <button class="run" id="g-run" type="button">Generate</button>
+    <span class="status" id="g-status"></span>
+  </div>
+  <p class="hint pad">Qwen2.5-0.5B-Instruct reads this project's own docs and code as a long prompt, then answers twice, one token at a time, alternating: once with the stock fp16 KV cache + PyTorch SDPA, once with the KV cache kept on the GPU in int8 and kvwear's attention kernel.</p>
+  <div class="race">
+    <div class="card lane" id="g-fp16">
+      <div class="lane-head"><span class="key k2"></span><h2>fp16 cache + PyTorch SDPA</h2></div>
+      <div class="lane-stats"><div><span class="big" data-f="tok_s">–</span><span class="unit">tok/s</span></div><div><span class="mid" data-f="kv">–</span><span class="unit">KV MB</span></div><div><span class="mid" data-f="prefill">–</span><span class="unit">prefill s</span></div></div>
+      <div class="out" data-f="text"></div>
+    </div>
+    <div class="card lane" id="g-int8">
+      <div class="lane-head"><span class="key k1"></span><h2>int8 GPU cache + kvwear kernel</h2></div>
+      <div class="lane-stats"><div><span class="big" data-f="tok_s">–</span><span class="unit">tok/s</span></div><div><span class="mid" data-f="kv">–</span><span class="unit">KV MB</span></div><div><span class="mid" data-f="prefill">–</span><span class="unit">prefill s</span></div></div>
+      <div class="out" data-f="text"></div>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="card wide">
+      <h2>Per-token latency</h2>
+      <div id="g-chart" class="chart"></div>
+    </div>
+    <div class="card">
+      <h2>Result</h2>
+      <div class="hero" id="g-hero"><span class="muted">generate to measure</span></div>
+    </div>
+  </div>
+</section>
+</main>
+
+<div class="tip" id="tip" role="status" hidden></div>
+<footer>kvwear · KV-cache offloading and SSD wear · CUDA kernels in <code>kvwear/cuda</code> · write-up in <code>docs/CUDA.md</code></footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

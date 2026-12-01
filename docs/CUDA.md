@@ -394,6 +394,72 @@ table is kept.)
 
 ---
 
+### 7.2 Closing the loop: int8 from the SSD to the attention kernel and back
+
+With `store.codec_device=cuda` alone, a quantized block still changes representation three times
+per turn: SSD int8 → **dequantize** to fp16 (`BlockLoader`) → fp16 attention (HF SDPA) → new KV
+copied off the GPU as **fp16** → the writer thread **quantizes** it again on eviction.
+`--set store.gpu_kv=int8` removes all three conversions:
+
+```
+SSD int8 block ──pinned DMA──► int8_blocks_xfer (repack, no math) ──► Int8GpuCache (int8 on the GPU)
+                                                                           │
+                         prefill: Int8GpuCache.update -> SDPA over the dequantized past
+                         decode : paged int8 attention (v2 MHA / v5 GQA) reads int8 directly
+                                                                           │
+SSD  ◄── writer writes the bytes as they are ◄── EncodedBlock ◄── int8_blocks_xfer (export) ◄──┘
+```
+
+* **`int8_blocks_xfer`** (`kvcache_kernels.cu`): one kernel, both directions. A block payload is
+  `[scales][int8]` with rows ordered (layer, K/V, head, token); the cache holds one buffer per layer
+  with rows (K/V, head, token). `blockIdx.y` = block, one thread per 8 int8 values (8-byte loads and
+  stores), the first thread of each row also moves the row's fp16 scales. No conversion: the cache
+  holds exactly the quantized bytes that were on the SSD.
+* **`Int8GpuCache.load_blocks` / `export_blocks`**: all blocks of a request in one pinned buffer,
+  per-block async DMA, one repack launch; export is one launch + one D2H copy and yields finished
+  `EncodedBlock`s (with the codec header), so the writer thread only writes bytes.
+* **Exactness**: `append_int8` quantizes exactly like the CPU codec, so an exported block is
+  **byte-identical** to `Codec("int8").encode()` of the same fp16 values, and a loaded block gathers
+  back to exactly `Codec.decode()` (tests). Admission, hits and SSD bytes written are identical to the
+  fp16 GPU path (end-to-end test on OPT-125m); only the values inside new blocks can differ in the
+  last bits, because attention within a turn now also reads int8.
+* **Both model families**: Qwen2/Llama-style models through transformers' `AttentionInterface`; OPT,
+  which hard-codes its attention class, through a per-layer wrapper that runs decode steps
+  (projections → `append_int8` → paged int8 kernel → `out_proj`) and leaves prefill to the stock path.
+
+**Measuring it:** `bash linux/gpu_loop_e2e.sh [reps]` runs OPT-1.3B (256 MB RAM tier; `spill_int8`,
+`reuse_int8`) and Qwen2.5-0.5B with 8–12K-token documents (`reuse_int8`) through all three paths
+(cpu / cuda / cuda-int8, order shuffled per repetition) and writes `results/cuda/loop/compare.md`:
+TTFT, mean latency, decode tokens/s, load / extract / writer-encode time, PCIe bytes, SSD bytes and
+hits. (Timing results pending: the run needs the laptop plugged in and the GPU otherwise idle.)
+
+---
+
+## Live dashboard (for demonstrations)
+
+`bash linux/dashboard.sh` (or `windows\dashboard.ps1`, which also opens the browser) starts a small
+server in WSL; open http://localhost:8765. Every panel runs its benchmark **live on the GPU** when
+its button is pressed and streams the results kernel by kernel (Server-Sent Events). Standard
+library only on the server, plain JS + SVG on the page, so it works offline.
+
+| Tab | What runs live |
+|---|---|
+| telemetry strip | `nvidia-smi` every second: SM / memory clock, utilization, power, temperature, VRAM; badges for battery power and for a power-profile clock cap |
+| 1 · Quantize ladder | v0 → v4 on 12–192 MiB of KV, GB/s against the DRAM peak, each stage checked byte-for-byte against the CPU codec, plus the same math as PyTorch ops |
+| 2 · Decode attention | PyTorch SDPA, dequantize + SDPA, the fp16 kernel and int8 v1 → v5 for Qwen2.5-0.5B, a Llama-3-8B shape or OPT-1.3B at 2K–32K tokens; µs, GB/s, error vs fp32 |
+| 3 · Roofline | measure the FP32 / DRAM ceilings live; points from tabs 1–2 appear on it as they are measured |
+| 4 · Streams | the writer/model overlap experiment with its real CUDA-event timeline |
+| 5 · Occupancy | `kernel_attributes()`: registers, spills, shared memory, occupancy, limiter for every kernel |
+| 6 · Generation race | Qwen2.5-0.5B answers a question about this repository's own docs (4K–31.7K-token prompt) twice, token by token, alternating: fp16 cache + SDPA vs int8 GPU cache + kvwear kernel; tok/s, KV MB, per-token latency |
+
+Presenter shortcuts: `/?tab=attn&autorun=1` opens a tab and starts it; `&theme=light` for a bright
+projector. GPU jobs run one at a time (a lock), each starts with a short sustained load so the GPU
+leaves its idle clocks before anything is timed. Before presenting: plug in, Windows power mode
+"Best performance", laptop vendor app in performance mode; otherwise the driver can pin the SM clock
+at ~780 MHz under load (reported as SW power/thermal capping), and the dashboard shows a warning.
+
+---
+
 ## CUDA concepts demonstrated (where to look)
 
 | Concept | Where | What it shows |
@@ -433,7 +499,7 @@ table is kept.)
 sudo apt-get install -y --no-install-recommends cuda-nvcc-12-1 cuda-cudart-dev-12-1
 pip install ninja
 
-bash linux/cuda_env.sh python -m pytest -q tests/test_cuda.py     # 126 tests; first call builds (~1 min)
+bash linux/cuda_env.sh python -m pytest -q tests/test_cuda.py     # 133 tests; first call builds (~1 min)
 bash linux/cuda_env.sh python -m kvwear.cuda.bench --out results/cuda            # kernels, PCIe, load path
 bash linux/cuda_env.sh python -m kvwear.cuda.bench_attention --out results/cuda  # int8 decode attention
 bash linux/cuda_env.sh python -m kvwear.cuda.bench_overlap --out results/cuda    # stream overlap timeline
@@ -441,6 +507,7 @@ bash linux/cuda_env.sh bash linux/cuda_e2e.sh 3                                 
 bash linux/cuda_env.sh python -m kvwear.cuda.bench_generate --out results/cuda   # generation, int8 GPU KV cache
 bash linux/cuda_env.sh python -m kvwear.cuda.roofline --out results/cuda         # ceilings, roofline, occupancy
 sudo bash linux/setup_nsight.sh && bash linux/profile_ncu.sh                      # Nsight Compute report (counters enabled)
+bash linux/dashboard.sh                                                           # live dashboard on http://localhost:8765
 
 # use it in any experiment
 python -m kvwear.runner --config configs/default.yaml --policy reuse_int8 --set store.codec_device=cuda
@@ -459,15 +526,17 @@ kvwear/cuda/
   kvprof_kernels.cu      roofline ceiling kernels (FMA chains, stream read/copy/write), kernel attributes + occupancy
   kvprof.h               kernel registry shared by the .cu files
   kvquant_bindings.cpp   PyTorch bindings (current-stream aware, shape/alignment checks)
-  kvcache_kernels.cu     append new K/V rows to a GPU int8 cache; gather (dequantize) for chunked prefill
+  kvcache_kernels.cu     append new K/V rows to a GPU int8 cache; gather for chunked prefill;
+                         int8_blocks_xfer: SSD int8 blocks <-> GPU int8 cache (closed loop)
   kvcache_bindings.cpp   bindings for the cache extension
-  int8_cache.py          Int8GpuCache (transformers Cache) + int8 decode-attention hook
+  int8_cache.py          Int8GpuCache (transformers Cache, load_blocks / export_blocks) + int8 decode
+                         hooks (AttentionInterface for Qwen/Llama, per-layer wrapper for OPT)
   __init__.py            JIT build, PinnedBuffer, GpuCodec (own stream), BlockLoader
   attention.py           PagedInt8KV (block table), choose_kernel (variant + split size), dense baseline, fp32 reference
   roofline.py            measured ceilings, kernels on the roofline, occupancy report and plots
   ncu_targets.py         one launch per kernel for Nsight Compute;  ncu_report.py  ncu CSV -> ncu.md
   bench.py, bench_attention.py, bench_overlap.py, bench_generate.py, compare_e2e.py
-tests/test_cuda.py       126 tests (skipped automatically without a GPU / nvcc)
+tests/test_cuda.py       133 tests (skipped automatically without a GPU / nvcc)
 tests/test_ncu_report.py Nsight Compute report parser (no GPU needed)
 linux/setup_nsight.sh    ncu / nsys for WSL from the Windows Nsight installs;  linux/profile_ncu.sh  full profile
 ```
@@ -476,9 +545,9 @@ linux/setup_nsight.sh    ncu / nsys for WSL from the Windows Nsight installs;  l
 
 ## 9. Limitations and next steps
 
-* The int8 GPU cache is wired into Qwen2-style models (transformers `AttentionInterface`) for
-  batch-1 decoding; batched decoding, OPT's attention class, and feeding SSD blocks straight into
-  the GPU cache's block table (no fp16 round trip on SSD hits) are next.
+* The int8 GPU cache covers Qwen2/Llama-style models (`AttentionInterface`) and OPT (per-layer
+  wrapper) for batch-1 decoding, and with `store.gpu_kv=int8` it is fed straight from SSD blocks
+  (closed loop, §7.2). Batched decoding is next; the closed loop's end-to-end timing is pending.
 * Encoding still copies pageable → pinned on the CPU (1.1 ms per 12 MiB block); reading SSD blocks
   straight into a pinned slab pool would remove that copy for the load path too.
 * Kernel timings are on one laptop GPU whose clocks vary with temperature; all numbers are

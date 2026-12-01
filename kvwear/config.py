@@ -24,6 +24,11 @@ class WorkloadConfig:
     turns: dict = field(default_factory=lambda: {"doc_qa": (3, 7), "debug": (2, 5), "general": (1, 6)})
     gen_tokens: int = 32              # tokens decoded per turn (timed, then discarded)
     max_context_tokens: int = 2000    # prompt budget; oldest turns are dropped beyond this
+    # real traces (kvwear/trace.py): source = "synthetic" or "trace"
+    source: str = "synthetic"
+    trace_path: str = ""
+    trace_skip: int = 0               # first conversation used; the predictor trains on a later slice
+    doc_min_tokens: int = 300         # a user turn this long counts as a pasted document
 
 
 @dataclass
@@ -39,6 +44,10 @@ class StoreConfig:
     # "cuda": quantize on the GPU (writer thread, own stream) and decode SSD hits on the GPU,
     # straight into the attention cache (kvwear/cuda). Same bytes on disk as "cpu".
     codec_device: str = "cpu"
+    # "int8" (needs codec_device=cuda, the hf engine and a plain int8 policy): close the GPU loop.
+    # Cached blocks are repacked (not decoded) into an int8 GPU cache, decode attention reads int8
+    # directly, and new blocks leave the GPU as finished int8 payloads. "fp16": the classic path.
+    gpu_kv: str = "fp16"
 
 
 @dataclass
@@ -51,6 +60,7 @@ class EngineConfig:
     # sim engine: synthetic compute cost (seconds) -- only for developing policies without a GPU
     sim_prefill_s_per_token: float = 0.0004
     sim_decode_s_per_token: float = 0.02
+    sim_tokenizer: str = "fake"       # "model": tokenize with engine.model's real tokenizer (real-trace runs)
     # flexgen engine
     flexgen_percent: tuple = (100, 0, 0, 0, 100, 0)
     flexgen_prompt_len: int = 512

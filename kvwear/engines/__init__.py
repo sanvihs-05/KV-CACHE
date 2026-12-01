@@ -33,6 +33,7 @@ class TurnResult:
     decode_s: float        # remaining generated tokens
     extract_s: float       # copying the new KV blocks back to host memory
     new_kv: np.ndarray     # [layers, 2, kv_heads, T, head_dim] for the requested token range
+    new_blocks: list | None = None   # gpu_kv=int8: the same range as finished int8 blocks (EncodedBlock)
 
 
 def make_engine(cfg):
