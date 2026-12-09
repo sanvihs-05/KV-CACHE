@@ -140,6 +140,12 @@ up its prompt's block hashes in order; RAM hits are promoted, SSD hits are read 
 and the first miss ends the usable prefix. The uncached suffix is recomputed and its new blocks are
 offered to the store. A **policy** is an admission rule plus a codec.
 
+![Figure 1: kvwear architecture](figures/fig1_architecture.png)
+
+**Figure 1.** Data flow. New KV blocks enter the RAM tier; when RAM evicts a block the admission
+policy decides whether it is written to the SSD (optionally quantized) or dropped. A dropped block
+that is needed again is recomputed.
+
 ### 4.2 Baseline admission rules
 
 | Rule | Behaviour |
@@ -226,6 +232,12 @@ content and turn structure, interleaved like the synthetic workload. Conversatio
 49% have a single turn and 17% have five or more. The predictors train on the conversations that
 follow each evaluated slice.
 
+![Figure 2: WildChat workload](figures/fig_wildchat.png)
+
+**Figure 2.** The WildChat sample. Half of all conversations end after one turn, so any KV written
+for them is never read again; user messages are short (median 15 words) but have a long tail of
+pasted documents and code.
+
 ### 5.3 Measurement protocol
 
 Per repetition, policies run in shuffled order; each run is bracketed by SMART reads with a Linux
@@ -278,6 +290,16 @@ Admission and quantization compound: 30% (admission) and 49% (int8) give 64% tog
 difference is resolved beyond the ±5% run-to-run noise. Write-through writes 0.100 GB per chat
 (Linux); the SSD absorbs **2.0×** that (SMART ÷ Linux), the virtual-disk amplification.
 
+![Figure 3: writes saved vs latency](../results/final/report_ram256_linux/tradeoff.png)
+
+**Figure 3.** SSD writes saved vs change in mean latency per turn (OPT-1.3B, 256 MB RAM tier; error
+bars = 1 std over 3 repetitions). Every SSD policy lies within the run-to-run noise of write-through;
+only `no_ssd`, which recomputes every miss, is measurably slower.
+
+![Figure 4: writes per policy](../results/final/report_ram256_linux/writes_per_policy.png)
+
+**Figure 4.** GB written to the SSD per 1,000 prompt tokens for each policy (same setting).
+
 ### 6.3 Other settings
 
 | Setting (Linux counter) | reuse | reuse_int8 | oracle | no_ssd latency |
@@ -296,6 +318,17 @@ difference is resolved beyond the ±5% run-to-run noise. Write-through writes 0.
 * With long documents, recomputing (no SSD) is 43% slower than reloading (TTFT 0.83 s vs 0.21 s):
   the SSD tier pays for itself, and int8 is where the savings come from (most long-document blocks
   are shared and worth keeping).
+
+![Figure 5: savings by setting](figures/fig_savings_by_setting.png)
+
+**Figure 5.** Write savings of reuse-aware admission, int8 alone and both together in every setting,
+with the oracle admission bound (orange tick, fp16). The two techniques compound everywhere; the
+1,000-token and long-document settings were not run with `spill_int8`.
+
+![Figure 6: long-document trade-off](../results/final/report_qwen_long_linux_bytes_written/tradeoff.png)
+
+**Figure 6.** The long-document setting (Qwen2.5-0.5B, 8–12K-token documents): dropping the SSD tier
+costs +43% latency, so the tier must stay and the savings must come from what it writes.
 
 ### 6.4 Quality of quantized KV
 
@@ -336,7 +369,13 @@ On real chats the learned policy dominates the Bayesian one across the whole tra
 synthetic workload, whose generator matches the Bayesian model's assumptions, the two are equal
 (95% of reloads at 70% of the writes for both).
 
-![Admission trade-off](../results/predictor/pareto.png)
+![Figure 7: admission trade-off](../results/predictor/pareto.png)
+
+**Figure 7.** SSD hits kept (% of the oracle's) vs SSD writes (% of write-through) as each
+policy's threshold sweeps from 0.1 to 0.9, mean of 10 slices. Squares: the budget controller at
+targets of 20–50%; star: oracle; diamond: spill / write-through; open circles: the default threshold
+0.5. Left: WildChat, where the learned curve lies above the Bayesian one. Right: synthetic chats,
+where the two coincide.
 
 **What the learned model uses.** Standardized logistic-regression weights on WildChat (log-odds per
 +1 standard deviation): *live* (the block is still inside some conversation's context) +1.50, the
@@ -344,6 +383,12 @@ Bayesian estimate +1.06, prompt length −0.91 (long prompts are truncated, so t
 time +0.50, past requests for the block +0.48, block age −0.33; turn index, document and sharing flags
 carry little weight once the others are known. The model reaches 80% training accuracy on a 23%
 positive rate (2,065 training evictions per slice).
+
+![Figure 8: learned model weights](figures/fig_learned_weights.png)
+
+**Figure 8.** Standardized weights of the learned admission model on WildChat. Whether the block is
+still inside a live context matters more than the Bayesian continuation estimate, and long prompts
+argue against writing (truncation will discard their blocks).
 
 **Calibration.** At the default threshold 0.5 the learned policy is more conservative than the
 Bayesian one (−71% writes with 61% of reloads vs −48% with 77%), because its probabilities are
@@ -361,6 +406,12 @@ predictable across slices:
 A budget of 50% admits fewer blocks than the Bayesian policy and keeps slightly more reloads, with a
 write volume three times more predictable, which is what an endurance guarantee needs.
 
+![Figure 9: budget controller](figures/fig_budget.png)
+
+**Figure 9.** Per-slice write volume (left) and reloads kept (right) on the 10 WildChat slices. With
+a fixed threshold the write volume of the Bayesian policy ranges from 33% to 72% of write-through;
+the budget controller holds it near its target.
+
 ### 6.6 Distribution shift
 
 Training the Bayesian predictor on a deliberately different workload (80% general chats, 1–3 turns,
@@ -376,6 +427,13 @@ From the measured GB per chat (OPT-1.3B, 256 MB RAM tier, Linux counter), at 300
 alone), `reuse_int8` 1.3% per year (76 years). Including the measured virtual-disk amplification
 (×2.0) halves both lifetimes. For Qwen-class models (12 KiB/token) the wear is about 14× lower. The
 dashboard's lifetime calculator recomputes these projections for any usage level.
+
+![Figure 10: projected SSD lifetime](figures/fig_lifetime.png)
+
+**Figure 10.** Years until the drive's 300 TBW rating from KV writes alone at 300 chats/day, without
+(solid) and with (hatched) the measured virtual-disk amplification. Lifetime scales inversely with
+usage: at 3,000 chats/day, divide every bar by 10 and write-through with amplification falls below a
+5-year warranty.
 
 ---
 
@@ -399,6 +457,45 @@ A measured roofline (FMA-chain and 128-bit streaming kernels: 4.85 TFLOP/s, 170 
 per-kernel occupancy report located the remaining bottleneck: the CUDA-core GQA kernel needed 168
 registers per thread (25% occupancy) and reached only 18% of the bandwidth, which motivated the
 tensor-core redesign.
+
+![Figure 11: quantization kernel ladder](../results/cuda/kernel_bandwidth.png)
+
+**Figure 11.** Achieved bandwidth of each optimization stage of the quantization kernel on 192 MiB
+of OPT-1.3B KV, against the device-to-device memcpy ceiling and the 188 GB/s DRAM peak.
+
+![Figure 12: reload path](../results/cuda/assembly_speedup.png)
+
+**Figure 12.** Time to load 16 cached blocks (1,024 tokens) into the attention cache: CPU decode,
+concatenate and copy vs the CUDA block loader.
+
+![Figure 13: stream overlap](../results/cuda/overlap_timeline.png)
+
+**Figure 13.** GPU timelines (CUDA events) of six prefills with KV encoding: blocking on the
+default stream, on a CPU thread, and on the SSD writer's own CUDA stream, where encoding hides
+under the model's kernels.
+
+![Figure 14: roofline](../results/cuda/roofline.png)
+
+**Figure 14.** Left: measured roofline of the RTX 3050 Laptop GPU (170 GB/s, 4.85 TFLOP/s) with
+each kernel version placed by arithmetic intensity; cuBLAS GEMMs mark the compute-bound region.
+Right: bandwidth efficiency of the memory-bound kernels, as a percentage of the measured DRAM ceiling.
+
+![Figure 15: occupancy](../results/cuda/occupancy.png)
+
+**Figure 15.** Theoretical occupancy of every kernel and the resource that limits it (registers per
+thread in the labels). The CUDA-core GQA kernel for Qwen2.5-0.5B needs 168 registers and is limited
+to 25%.
+
+![Figure 16: decode attention](../results/cuda/attention_decode.png)
+
+**Figure 16.** Decode-attention time per layer vs context length for the three model shapes:
+PyTorch SDPA, the dense fp16 kernel, dequantize-then-SDPA, and the paged int8 kernels v1–v5 (log
+scales).
+
+![Figure 17: generation with int8 GPU cache](../results/cuda/generate.png)
+
+**Figure 17.** Decode throughput and KV memory of Qwen2.5-0.5B generation with the fp16 vs int8 GPU
+KV cache as the context grows to 31.7K tokens.
 
 ---
 
@@ -445,6 +542,8 @@ python tools/prep_wildchat.py --out ~/traces/wildchat_en.jsonl --limit 5000
 python -m kvwear.trace_experiment --trace ~/traces/wildchat_en.jsonl --out results/trace
 # admission predictor: Bayesian vs learned vs oracle, threshold sweeps, budget controller
 python -m kvwear.predictor_experiment --trace ~/traces/wildchat_en.jsonl --out results/predictor
+# paper figures drawn from the recorded results (docs/figures/)
+python tools/make_paper_figures.py --trace ~/traces/wildchat_en.jsonl
 # GPU benchmarks
 bash linux/cuda_env.sh python -m kvwear.cuda.bench --out results/cuda
 bash linux/cuda_env.sh python -m kvwear.cuda.bench_attention --out results/cuda
@@ -456,16 +555,28 @@ bash linux/cuda_env.sh python -m pytest -q tests
 bash linux/dashboard.sh                         # http://localhost:8765
 ```
 
-## Appendix B: Figures available for the paper
+## Appendix B: Figure files
 
-| Figure | File |
-|---|---|
-| Writes vs latency trade-off, OPT-1.3B 256 MB | `results/final/report_ram256_linux/tradeoff.png` |
-| Writes per policy | `results/final/report_ram256_linux/writes_per_policy.png` |
-| Long-document trade-off, Qwen2.5-0.5B | `results/final/report_qwen_long_linux_bytes_written/tradeoff.png` |
-| Admission trade-off: Bayesian vs learned vs oracle vs budget | `results/predictor/pareto.png` |
-| Quantization kernel ladder | `results/cuda/kernel_bandwidth.png` |
-| Roofline and occupancy | `results/cuda/roofline.png`, `results/cuda/occupancy.png` |
-| Decode attention v1–v5 | `results/cuda/attention_decode.png` |
-| Stream overlap timeline | `results/cuda/overlap_timeline.png` |
-| Generation with the int8 GPU cache | `results/cuda/generate.png` |
+All figures are PNGs at print resolution. Figures 1, 2, 5, 8, 9 and 10 are drawn from the recorded
+results by `python tools/make_paper_figures.py`; the others are written by the experiment and
+benchmark scripts themselves.
+
+| # | Figure | Section | File |
+|---|---|---|---|
+| 1 | Architecture and data flow | 4.1 | `docs/figures/fig1_architecture.png` |
+| 2 | WildChat workload: turns and message lengths | 5.2 | `docs/figures/fig_wildchat.png` |
+| 3 | Writes saved vs latency, OPT-1.3B 256 MB | 6.2 | `results/final/report_ram256_linux/tradeoff.png` |
+| 4 | Writes per policy, OPT-1.3B 256 MB | 6.2 | `results/final/report_ram256_linux/writes_per_policy.png` |
+| 5 | Write savings in every setting | 6.3 | `docs/figures/fig_savings_by_setting.png` |
+| 6 | Long-document trade-off, Qwen2.5-0.5B | 6.3 | `results/final/report_qwen_long_linux_bytes_written/tradeoff.png` |
+| 7 | Admission trade-off: Bayesian vs learned vs budget vs oracle | 6.5 | `results/predictor/pareto.png` |
+| 8 | Learned model weights | 6.5 | `docs/figures/fig_learned_weights.png` |
+| 9 | Budget controller: per-slice writes and reloads | 6.5 | `docs/figures/fig_budget.png` |
+| 10 | Projected SSD lifetime | 6.7 | `docs/figures/fig_lifetime.png` |
+| 11 | Quantization kernel ladder | 7 | `results/cuda/kernel_bandwidth.png` |
+| 12 | Reload path: CPU vs CUDA loader | 7 | `results/cuda/assembly_speedup.png` |
+| 13 | Stream overlap timeline | 7 | `results/cuda/overlap_timeline.png` |
+| 14 | Roofline and bandwidth efficiency | 7 | `results/cuda/roofline.png` |
+| 15 | Kernel occupancy | 7 | `results/cuda/occupancy.png` |
+| 16 | Decode attention v1–v5 vs context | 7 | `results/cuda/attention_decode.png` |
+| 17 | Generation with the int8 GPU cache | 7 | `results/cuda/generate.png` |
