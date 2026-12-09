@@ -13,6 +13,10 @@ the SSD, and in what format:
                 predicted to be read again (see ReuseAware below)
   oracle        knows the future trace and writes only blocks that are read again.
                 Not implementable; it is the upper bound on writes saved.
+  learned       a logistic-regression model trained to imitate the oracle from online features
+                (kvwear/learned.py); threshold = minimum P(read again) to write
+  budget        learned scorer + an endurance-budget controller: the threshold adapts so that
+                the fraction of evicted blocks written tracks the target (budget@0.3 = ~30%)
 
 Spec grammar:  "<admission>[@<threshold>]/<codec>"   e.g. "reuse@0.4/int4+zstd"
 Named presets: see PRESETS.
@@ -37,7 +41,11 @@ PRESETS = {
     "reuse_int8": "reuse@0.5/int8",
     "reuse_int4": "reuse@0.5/int4",
     "oracle": "oracle/fp16",
+    "oracle_int8": "oracle/int8",
     "oracle_int4": "oracle/int4",
+    "learned": "learned@0.5/fp16",
+    "learned_int8": "learned@0.5/int8",
+    "budget_int8": "budget@0.3/int8",
 }
 
 
@@ -247,7 +255,7 @@ class Policy:
 
 
 def make_policy(name_or_spec: str, *, continuation: ContinuationModel | None = None,
-                future: dict[str, list[int]] | None = None) -> Policy:
+                future: dict[str, list[int]] | None = None, learned=None) -> Policy:
     spec = PRESETS.get(name_or_spec, name_or_spec)
     adm_part, _, codec_part = spec.partition("/")
     adm_name, _, thr = adm_part.partition("@")
@@ -260,6 +268,14 @@ def make_policy(name_or_spec: str, *, continuation: ContinuationModel | None = N
         adm = SpillOnEvict()
     elif adm_name == "reuse":
         adm = ReuseAware(float(thr) if thr else 0.5, continuation)
+    elif adm_name in ("learned", "budget"):
+        if learned is None:
+            raise ValueError(f"'{adm_name}' policy needs a trained model (kvwear.learned.train_learned)")
+        from .learned import BudgetAdmission, LearnedAdmission
+        if adm_name == "learned":
+            adm = LearnedAdmission(float(thr) if thr else 0.5, continuation or ContinuationModel(), learned)
+        else:
+            adm = BudgetAdmission(float(thr) if thr else 0.3, continuation or ContinuationModel(), learned)
     elif adm_name == "oracle":
         if future is None:
             raise ValueError("oracle policy needs the future trace")

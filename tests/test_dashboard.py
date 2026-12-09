@@ -56,9 +56,22 @@ def test_busy_when_gpu_lock_held(srv):
 
 def test_static_files_and_containment(srv):
     page = urllib.request.urlopen(f"{srv}/", timeout=10).read().decode()
-    assert "kvwear live GPU" in page
-    assert urllib.request.urlopen(f"{srv}/static/app.js", timeout=10).status == 200
+    assert "kvwear dashboard" in page and "/static/main.js" in page
+    adv = urllib.request.urlopen(f"{srv}/advanced", timeout=10).read().decode()
+    assert "kvwear live GPU" in adv
+    for f in ("app.js", "main.js", "main.css"):
+        assert urllib.request.urlopen(f"{srv}/static/{f}", timeout=10).status == 200
     for bad in ("/static/../server.py", "/static/%2e%2e/server.py", "/api/run/nope"):
         with pytest.raises(urllib.error.HTTPError) as ei:
             urllib.request.urlopen(f"{srv}{bad}", timeout=10)
         assert ei.value.code == 404
+
+
+def test_results_summary_has_settings_and_quality():
+    r = jobs.results_summary()
+    ids = [s["id"] for s in r["settings"]]
+    assert "opt256" in ids
+    opt = next(s for s in r["settings"] if s["id"] == "opt256")
+    assert 0 < opt["policies"]["reuse_int8"]["saved_pct"] < 100
+    assert opt["policies"]["write_through"]["saved_pct"] == 0
+    assert r["quality"] and r["quality"]["int8"]["top1_pct"] > r["quality"]["int4"]["top1_pct"]

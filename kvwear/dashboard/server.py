@@ -76,6 +76,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 return self._send_file(STATIC / "index.html")
+            if path in ("/advanced", "/advanced.html"):
+                return self._send_file(STATIC / "advanced.html")
+            if path == "/api/results":
+                return self._send_json(jobs.results_summary())
             if path.startswith("/static/"):
                 return self._send_file(STATIC / path[len("/static/"):])
             if path == "/api/info":

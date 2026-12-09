@@ -400,3 +400,121 @@ def saved_roofline() -> dict | None:
             "spec_gbps": c["dram_gbps_spec"], "spec_gflops": c["fp32_gflops_spec_base_clock"],
             "points": [{"name": q["kernel"], "family": q["family"], "ai": q["ai"], "gflops": q["gflops"]}
                        for q in r["points"]]}
+
+
+# --------------------------------------------------------------------------- 7. experiment results (static)
+
+SETTINGS = [  # id, label, detail, report dir (Linux block-device counter, 3 reps each)
+    ("opt256", "OPT-1.3B", "256 MB RAM tier, 2K context", "report_ram256_linux"),
+    ("opt1000", "OPT-1.3B, 1000-token chats", "256 MB RAM tier", "report_ram256_ctx1000_linux"),
+    ("qwen", "Qwen2.5-0.5B (GQA)", "short chats", "report_qwen_linux_bytes_written"),
+    ("qwenlong", "Qwen2.5-0.5B, long documents", "8-12K-token documents", "report_qwen_long_linux_bytes_written"),
+]
+
+
+def results_summary() -> dict:
+    """The SSD-wear campaign + real-chat sweep + quantization quality, for the overview page."""
+    import csv
+    import json
+    import statistics
+    out = {"settings": [], "quality": None}
+    final = ROOT / "results" / "final"
+    for sid, label, detail, rep in SETTINGS:
+        f = final / rep / "summary.csv"
+        if not f.exists():
+            continue
+        pol = {}
+        for r in csv.DictReader(open(f, encoding="utf-8")):
+            def num(k):
+                try:
+                    return float(r[k])
+                except (KeyError, ValueError):
+                    return None
+            pol[r["policy"]] = {"saved_pct": num("writes_saved_pct"), "saved_err": num("writes_saved_err"),
+                                "slowdown_pct": num("slowdown_pct"), "slowdown_err": num("slowdown_err"),
+                                "gb_per_chat": num("gb_per_chat"), "years_to_tbw": num("years_to_tbw"),
+                                "ssd_hits": num("ssd_hits"), "virt_amp": num("virt_amplification")}
+        out["settings"].append({"id": sid, "label": label, "detail": detail, "kind": "measured",
+                                "source": "real model, Linux block-device counter, 3 repetitions",
+                                "policies": pol})
+    t = ROOT / "results" / "trace" / "trace.csv"
+    if t.exists():
+        rows = [r for r in csv.DictReader(open(t, encoding="utf-8")) if r["workload"].startswith("wildchat")]
+        by: dict = {}
+        for r in rows:
+            by.setdefault(r["policy"], []).append(r)
+        base = statistics.fmean(float(r["app_bytes_written"]) for r in by.get("write_through", []))
+        base_hits = statistics.fmean(float(r["ssd_hits"]) for r in by.get("write_through", []))
+        pol = {}
+        for p, rs in by.items():
+            w = statistics.fmean(float(r["app_bytes_written"]) for r in rs)
+            pol[p] = {"saved_pct": 100 * (1 - w / base) if base else None, "saved_err": None,
+                      "slowdown_pct": None, "gb_per_chat": w / 2**30 / max(1, statistics.fmean(
+                          float(r["num_conversations"]) for r in rs)),
+                      "years_to_tbw": None,
+                      "hits_kept_pct": 100 * statistics.fmean(float(r["ssd_hits"]) for r in rs) / base_hits
+                      if base_hits else None}
+        out["settings"].append({"id": "wildchat", "label": "Real ChatGPT chats (WildChat)",
+                                "detail": f"{len(rows) // max(1, len(by))} x 120 real conversations",
+                                "kind": "counts", "source": "real conversations, write counts (sim engine)",
+                                "policies": pol})
+    q = ROOT / "results" / "prelim" / "quality_opt-1.3b.json"
+    if q.exists():
+        d = json.loads(q.read_text())
+        out["quality"] = {k: {"top1_pct": 100 * v["top1_agree"],
+                              "ppl_delta_pct": 100 * (v["ppl_lossy"] / v["ppl_exact"] - 1), "samples": v["samples"]}
+                          for k, v in d["results"].items()}
+        out["quality"]["model"] = d["model"]
+    return out
+
+
+def _gpu_summary() -> dict | None:
+    """Recorded GPU results (results/cuda/*.json) for the GPU tab."""
+    import json
+    d = ROOT / "results" / "cuda"
+    out = {}
+    try:
+        b = json.loads((d / "bench.json").read_text())
+        big = "opt-1.3b x16 blocks (1024 tok, 192 MiB)"
+        out["ladder"] = [{"op": k["op"], "method": k["method"], "variant": k.get("variant"), "gbps": k["gbps"]}
+                         for k in b["kernels"] if k["shape"] == big]
+        out["assembly"] = b["assembly"]
+        out["peak_gbps"] = b["device"]["peak_gbps"]
+    except Exception:
+        pass
+    try:
+        out["overlap"] = json.loads((d / "overlap.json").read_text())["rows"]
+    except Exception:
+        pass
+    try:
+        out["attention"] = [r for r in json.loads((d / "attention.json").read_text()) if r["tokens"] == 32768]
+    except Exception:
+        pass
+    try:
+        out["generate"] = json.loads((d / "generate.json").read_text())["rows"]
+    except Exception:
+        pass
+    return out or None
+
+
+def _predictor_summary() -> dict | None:
+    import json
+    f = ROOT / "results" / "predictor" / "predictor.json"
+    if not f.exists():
+        return None
+    d = json.loads(f.read_text())
+    return {"features": d["features"],
+            "workloads": {k: {"summary": v["summary"], "importance": v["importance"],
+                              "train_examples": v["train_examples"], "train_pos_rate": v["train_pos_rate"],
+                              "slices": len({r["slice"] for r in v["runs"]})}
+                          for k, v in d["workloads"].items()}}
+
+
+_results_summary_base = results_summary
+
+
+def results_summary() -> dict:          # noqa: F811 - extends the version above
+    out = _results_summary_base()
+    out["gpu"] = _gpu_summary()
+    out["predictor"] = _predictor_summary()
+    return out

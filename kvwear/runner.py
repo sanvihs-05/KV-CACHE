@@ -23,7 +23,7 @@ from pathlib import Path
 from .blocks import block_hashes
 from .config import ExperimentConfig, load_config
 from .diskstats import DirSizeMonitor, DiskCounter
-from .policy import ContinuationModel, RequestContext, make_policy
+from .policy import PRESETS, ContinuationModel, RequestContext, make_policy
 from .store import TieredKVStore, prepare_offload_dir
 from .workload import generate_workload, turn_gap_stats
 
@@ -111,9 +111,16 @@ def run_multiturn(cfg: ExperimentConfig, run_dir: Path, verbose: bool, train_set
         if left < 1:
             raise ValueError("the trace has no conversations left to train the reuse predictor on")
         train_cfg.num_conversations = min(train_cfg.num_conversations, left)
-    counts, gaps = turn_gap_stats(make_workload(train_cfg, engine.tokenizer))
-    policy = make_policy(cfg.policy, continuation=ContinuationModel(counts, gaps),
-                         future=future_uses(wl.requests, B))
+    train_wl = make_workload(train_cfg, engine.tokenizer)
+    counts, gaps = turn_gap_stats(train_wl)
+    cont = ContinuationModel(counts, gaps)
+    learned = None
+    adm_name = PRESETS.get(cfg.policy, cfg.policy).split("/")[0].split("@")[0]
+    if adm_name in ("learned", "budget"):           # learned admission: imitate the oracle on the training trace
+        from .learned import train_learned
+        ram_blocks = int(cfg.store.ram_mb * 2**20) // (engine.bytes_per_token * B)
+        learned = train_learned(train_wl, B, ram_blocks, cont)
+    policy = make_policy(cfg.policy, continuation=cont, future=future_uses(wl.requests, B), learned=learned)
 
     warn_offload_location(cfg.store.offload_dir)
     s = cfg.store

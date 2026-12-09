@@ -36,7 +36,11 @@ A live dashboard runs every GPU benchmark on demand for demonstrations. Details:
 **Real conversations.** On 360 real multi-turn ChatGPT conversations (WildChat-1M), `reuse_int8`
 cuts SSD writes by **75%** (vs 62% on the synthetic workload). The predictor's cost is larger on real
 chats: it drops 27% of the blocks that are later read from the SSD, against 4% on synthetic data
-([§8.8](#88-real-conversations-wildchat-1m)).
+([§8.8](#88-real-conversations-wildchat-1m)). A **learned admission policy** (logistic regression
+trained to imitate the oracle) keeps **5–11 percentage points more** of those reloads at the same write
+volume, and an **endurance-budget controller** makes the write volume predictable
+([§8.9](#89-learned-admission-and-an-endurance-budget)). A paper-style report of the whole study is in
+[docs/PAPER.md](docs/PAPER.md).
 
 ---
 
@@ -281,7 +285,9 @@ and one Qwen2.5-0.5B block is 768 KiB.
 | `spill_int8`, `spill_int4`, `spill_fp16_zstd` | on eviction | quantized / compressed | quantization alone |
 | `reuse` | on eviction, **only if predicted reuse ≥ threshold (0.5)** | fp16 | admission alone |
 | `reuse_int8`, `reuse_int4` | reuse-aware | int8 / int4 | both levers |
-| `oracle`, `oracle_int4` | only blocks the future trace reads again | fp16 / int4 | upper bound (not implementable) |
+| `oracle`, `oracle_int8`, `oracle_int4` | only blocks the future trace reads again | fp16 / int8 / int4 | upper bound (not implementable) |
+| `learned`, `learned_int8` | on eviction, if a logistic-regression model trained to imitate the oracle predicts P(read again) ≥ 0.5 | fp16 / int8 | learned admission (§8.9) |
+| `budget_int8` (`budget@<rate>`) | learned scorer + endurance-budget controller: the threshold adapts so that the share of evicted blocks written tracks the target | int8 | predictable write volume (§8.9) |
 | `no_ssd` | never | — | lower bound on writes; shows the cost of recomputing |
 
 `ReuseAware` scores an evicted block as follows, in order. The block is written to SSD if the score
@@ -571,12 +577,53 @@ compared with 3 seeds of the synthetic workload under identical settings
   dead.
 * **The predictor's cost also gets larger.** It drops 27% of the blocks that would later be read
   from the SSD (957 → 701 hits) against 4% on the synthetic trace, so 12% more prompt tokens are
-  recomputed. The oracle shows the gap: it saves 73% with no lost hits. A predictor trained on
-  real turn statistics (or an online threshold) is the obvious next step.
+  recomputed. The oracle shows the gap: it saves 73% with no lost hits. The learned admission
+  policy and budget controller of §8.9 close part of it.
 * Caveats: the interleaving is synthetic (WildChat timestamps would allow real arrival order), and
   these are counts. Latency on real chats was not measured with the real model.
 
-### 8.9 Wear projection
+### 8.9 Learned admission and an endurance budget
+
+On real chats the Bayesian predictor loses 23% of the SSD reloads the oracle keeps. `kvwear/learned.py`
+adds:
+
+* **`learned`**: logistic regression trained on the oracle's own decisions (label: the evicted
+  block is looked up again later) in the training conversations, from 10 online features per block:
+  the Bayesian estimate, turn, pasted document, idle time, shared, live, position in the prompt,
+  prompt length, block age, times requested. Fitted by Newton's method on standardized features;
+  one dot product per eviction. A **prefix-consistency** rule skips any block whose predecessor was
+  dropped and never written (it can never be reloaded).
+* **`budget@r`**: the learned scorer plus an integral controller that moves the threshold so the
+  share of evicted blocks written converges to `r`, e.g. derived from the drive's TBW budget.
+
+Evaluated with an **exact fast simulator** (`kvwear/fastsim.py`: the real store and policy code
+with placeholder blocks and an in-memory SSD index; `tests/test_fastsim.py` checks it reproduces the
+file-writing runner's counts exactly for 10 policies), on OPT-1.3B's geometry with the 256 MB / 20 GB
+tiers: 10 WildChat slices of 120 conversations and 10 synthetic seeds, thresholds 0.1–0.9
+(`python -m kvwear.predictor_experiment`, `results/predictor/`).
+
+SSD reloads kept (% of the oracle's) **at equal write volume**, WildChat:
+
+| writes (% of write-through) | Bayesian | learned |
+|---|---|---|
+| 30% | 55% | 61% (+6) |
+| 40% | 64% | 75% (**+11**) |
+| 50% | 75% | 84% (+9) |
+| 60% | 85% | 90% (+5) |
+
+* On real chats the learned policy dominates the Bayesian one across the whole curve. On the
+  synthetic workload (whose generator matches the Bayesian model's assumptions) they are equal.
+* Its largest weights: the block is still in a live context (+1.50), the Bayesian estimate (+1.06),
+  prompt length (−0.91: long prompts get truncated, so their blocks die).
+* At the default threshold 0.5 it is more conservative (−71% writes, 61% of reloads) because its
+  probabilities are calibrated to a 23% base rate: choose the operating point on the curve or by budget.
+* **Budget controller:** `budget@0.5` writes 47% (vs 52% for Bayesian) and keeps 78% of reloads (vs 77%),
+  with a write volume that varies ±4% across slices instead of ±12%: the predictability an endurance
+  guarantee needs.
+
+![Admission trade-off](results/predictor/pareto.png)
+
+### 8.10 Wear projection
 
 With OPT-1.3B at 1 GB RAM, write-through produces ~0.2 GB of SMART writes per 1,000 tokens, or
 ~0.6–1.0 GB per average chat. At 50 chats/day that is **~4–6% of a 300 TBW rating per year**
@@ -587,7 +634,7 @@ With OPT-1.3B at 1 GB RAM, write-through produces ~0.2 GB of SMART writes per 1,
 python -m kvwear.analysis project --gb-per-chat 2 --chats-per-day 50 --tbw-tb 300   # worked example
 ```
 
-### 8.10 Takeaways
+### 8.11 Takeaways
 
 1. Admission alone reaches 26–54% depending on the workload and tracks the oracle bound (37–82%).
    Quantization alone reaches 48–49% (int8).
@@ -603,14 +650,14 @@ python -m kvwear.analysis project --gb-per-chat 2 --chats-per-day 50 --tbw-tb 30
 
 ## 9. Tests
 
-`pytest` suite: **181 tests, all passing** in WSL with the GPU (48 core tests + 133 CUDA tests,
-~2 min). The 48 core tests need no GPU and also pass on Windows; the CUDA tests skip themselves
+`pytest` suite: **193 tests, all passing** in WSL with the GPU (60 core tests + 133 CUDA tests,
+~2 min). The 60 core tests need no GPU and also pass on Windows; the CUDA tests skip themselves
 when no GPU or `nvcc` is present. The end-to-end tests use the `sim` engine and real file I/O in a
 temporary directory.
 
 ```
 py -3.10 -m pytest -q tests                        # Windows (core tests; CUDA tests skip)
-bash linux/cuda_env.sh python -m pytest -q tests   # WSL with GPU: all 181
+bash linux/cuda_env.sh python -m pytest -q tests   # WSL with GPU: all 193
 ```
 
 | File | What is verified |
@@ -619,8 +666,9 @@ bash linux/cuda_env.sh python -m pytest -q tests   # WSL with GPU: all 181
 | `test_store.py` (14) | write-through writes each unique block exactly once; spill writes only on eviction; `no_ssd` never writes; lookup returns the longest prefix and promotes it; SSD capacity eviction deletes files; async writer correctness; quantized policies write fewer bytes; reuse-aware drops dead and keeps shared blocks; ghost list proves blocks; oracle writes only reused blocks and keeps blocks the current lookup needs; refuses to wipe a foreign directory; policy-spec parsing; continuation-model Bayes estimates |
 | `test_workload.py` (7) | determinism per seed; every turn emitted once with a correct last-turn flag; context budget respected; shared system prompt yields shared blocks; each turn extends the previous prefix; gap statistics; block-hash prefix property |
 | `test_cuda.py` (133) | every quantize optimization stage (v0–v4) produces **byte-identical** output to the CPU codec on 5 shapes incl. odd group sizes and misaligned payloads (fallback paths); GPU dequantize equals CPU decode exactly; zlib/zstd blocks; the batched loader equals CPU decode + concatenate for mixed fp16 / int8 / int4 blocks; the store writes identical SSD files and counts with `codec_device=cuda`; the runner writes identical bytes; paged int8 attention v1–v3 within 2e-3 and tensor-core v4/v5 within 4e-3 of an fp32 reference (MHA, GQA with R = 2..16, head_dim 64/128, scale groups 64/128, partial blocks, many/few splits); kernel selection; the int8 GPU generation cache appends bit-exactly and decodes within 2e-3; kernel-attribute report and roofline ceiling kernels; **closed int8 loop**: blocks exported from the GPU int8 cache are byte-identical to the CPU codec, SSD blocks load into it exactly (gather == CPU decode), OPT and Qwen decode on it tracks the fp16 model, and a real-model run with `gpu_kv=int8` makes the same hit / admission / write decisions as the fp16 GPU path while moving fewer bytes over PCIe |
+| `test_fastsim.py` (11) | the fast simulator reproduces the file-writing runner's hits, misses, admissions, writes, bytes and recomputed tokens exactly for 10 policies (incl. learned and budget); the learned model trains and beats the majority-class rate |
 | `test_trace.py` (5) | real-trace workloads: every turn once with a correct last-turn flag, pasted text marks `has_doc`, context budget holds, disjoint evaluation / training slices, trace statistics, a full runner sweep on a trace |
-| `test_dashboard.py` (4) | live dashboard server: SSE event streaming, job errors reported and the GPU lock released, "busy" while another GPU job runs, static files served and path traversal refused |
+| `test_dashboard.py` (5) | live dashboard server: SSE event streaming, job errors reported and the GPU lock released, "busy" while another GPU job runs, static files served and path traversal refused |
 | `test_ncu_report.py` (2) | Nsight Compute CSV parser: units ("6,291.5 Kbyte"), stall-reason ranking, combine kernels folded into their attention launch |
 | `test_end_to_end.py` (7) | full sim run across policies (`no_ssd` writes 0, `oracle` < `write_through`, `spill` ≤ `write_through`, int4 < 0.35× fp16, identical trace for every policy, recomputation bounds); analysis report generation; idle-rate subtraction; KV attribution via the `no_ssd` control; wear-projection arithmetic; FlexLLMGen command builder and output parser; dotted config overrides |
 
@@ -752,6 +800,9 @@ kvwear/
   workload.py         synthetic multi-turn chats (shared docs, one-off logs, abandonment, truncation)
   trace.py            real conversation traces (JSONL) -> the same Workload
   trace_experiment.py policy sweep on real traces vs the synthetic workload
+  learned.py          learned admission (logistic regression imitating the oracle) + budget controller
+  fastsim.py          exact fast policy simulator (real store/policy code, no KV data, no files)
+  predictor_experiment.py  Bayesian vs learned vs oracle threshold sweeps
   blocks.py           prefix-chained block hashes
   policy.py           admission policies, ReuseAware, ContinuationModel, Oracle, presets
   codecs.py           fp16 / int8 / int4 (+zstd/zlib), numpy and torch backends
@@ -772,15 +823,17 @@ kvwear/
     attention.py, roofline.py, ncu_targets.py, ncu_report.py, bench*.py, compare_e2e.py, compare_loop.py
   dashboard/          live GPU dashboard (stdlib HTTP server + SSE, plain JS/SVG page)
 docs/CUDA.md          GPU design, optimization steps, profiling, benchmarks, dashboard
+docs/PAPER.md         paper-style report of the whole study
 tools/prep_wildchat.py WildChat-1M -> kvwear trace (JSONL)
 linux/                setup_wsl.sh, check_offload.sh, run_sweep.sh, qwen_prelim.sh, cuda_env.sh,
                       cuda_e2e.sh, gpu_loop_e2e.sh, setup_nsight.sh, profile_ncu.sh, dashboard.sh,
                       flexllmgen-laptop.patch, pinned versions
 windows/              SmartLogger.psm1, KvwearWsl.psm1, log_smart.ps1, week1_check.ps1,
                       run_experiment.ps1, run_all.ps1, dashboard.ps1
-tests/                pytest suite (181 tests: 48 core + 133 CUDA)
+tests/                pytest suite (193 tests: 60 core + 133 CUDA)
 results/cuda/         kernel / attention / overlap / end-to-end GPU benchmarks and plots
 results/trace/        policies on real WildChat conversations vs the synthetic workload
+results/predictor/    Bayesian vs learned admission, threshold sweeps, budget controller
 results/final/        SMART-bracketed campaign: raw CSVs, reports, plots
 results/prelim/       Linux-only sweeps, quality results, FlexLLMGen runs
 ```
@@ -810,9 +863,9 @@ results/prelim/       Linux-only sweeps, quality results, FlexLLMGen runs
 
 ## 13. Future work
 
-* A better reuse predictor for real chats: on WildChat the Bayesian continuation model loses 27% of
-  the SSD hits that the oracle keeps. Richer features (message length, idle wall-clock time) or an
-  online threshold. Real arrival order from WildChat timestamps.
+* Close more of the gap to the oracle on real chats: the learned model keeps 61–90% of its reloads
+  depending on the operating point. Richer features (message lengths, wall-clock idle time), a
+  sequence model, and real arrival order from WildChat timestamps.
 * `oracle_int8` and more repetitions for the latency comparisons.
 * Larger models (7B-class with 4-bit weights) and longer contexts, where loading KV from SSD should
   dominate recomputation.
